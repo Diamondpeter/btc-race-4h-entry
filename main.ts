@@ -299,13 +299,18 @@ function decide(batch: Batch): OrderOut[] {
     // while it is actually held).
   }
 
-  // --- trend entry: one tranche per bar, capped by the cash reserve ---
+  // --- trend entry: one tranche per bar ---
+  // Size from the REMAINING core to buy, capped by the cash available while
+  // leaving the reserve in cash, so a rhythm buy can always fire afterwards.
+  // Sizing from equity alone once left the cash under the rhythm buy after a
+  // delayed tranche, freezing the bot with the core invested and no cash.
   if (entryLeft > 0) {
-    const investable = equityUsd - RESERVE_USD;
-    const slice = investable / TRANCHES;
-    if (slice >= minNotionalUsd && cashLeft >= slice) {
-      orders.push({ side: 'buy', client_id: clientId('c'), symbol: symbol.name, notional_quote_units: notionalUnits(slice), max_slippage_bps: MAX_SLIPPAGE_BPS });
-      cashLeft -= slice;
+    const remaining = equityUsd - RESERVE_USD - valueUsd(coreQty, close);
+    const slice = remaining / entryLeft;
+    const sized = Math.min(slice, cashLeft - RESERVE_USD);
+    if (sized >= minNotionalUsd && cashLeft >= sized) {
+      orders.push({ side: 'buy', client_id: clientId('c'), symbol: symbol.name, notional_quote_units: notionalUnits(sized), max_slippage_bps: MAX_SLIPPAGE_BPS });
+      cashLeft -= sized;
       entryLeft -= 1;
     }
     // Below the minimum, or out of cash, the tranche waits for the next bar.
