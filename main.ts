@@ -7,7 +7,7 @@
 // over 24 hours. This bot therefore rides the slow trend and trades little:
 // a slow EMA(50)/EMA(150) crossover decides the one big position, entered and
 // exited in five tranches (splitting a trade cuts its price impact, which
-// grows with the square of the size), and a small $150 position turns over on
+// grows with the square of the size), and a small $120 position turns over on
 // a fixed rhythm so the entry always clears the race's 20-trade bar. Every
 // decision is a pure function of the bars it has been fed: no clock, no
 // randomness, no network, no files outside the repository. Two runs on the
@@ -37,16 +37,18 @@ const SYMBOL_FALLBACK = 'CBBTC';
 const FAST_SPAN = 50;
 const SLOW_SPAN = 150;
 /** Enter when the EMA gap crosses above this (bps of price). */
-const ENTER_GAP_BPS = 10;
-/** Exit when the EMA gap crosses below zero. */
-const EXIT_GAP_BPS = 0;
+const ENTER_GAP_BPS = 15;
+/** Exit when the EMA gap crosses below this (bps of price). Patient: the
+ *  exit waits for a real reversal, so the core holds the drift longer. */
+const EXIT_GAP_BPS = -10;
 /** Tranches the one big position is built and sold in. */
 const TRANCHES = 5;
 /** Cash kept back so the small rhythm position can always trade. */
-const RESERVE_USD = 160;
-/** The small rhythm position, in USD. Bought for $150 so that, even after a
- *  fall, it is still worth the $100 a sell must be worth at the latest close. */
-const RHYTHM_USD = 150;
+const RESERVE_USD = 140;
+/** The small rhythm position, in USD. $120: cheap enough that its friction
+ *  is small, far enough above the $100 a sell must be worth that a fall
+ *  cannot strand it (the worst 20-bar move on the dev window is about -1%). */
+const RHYTHM_USD = 120;
 /** Buy the rhythm position again this many bars after its last buy. */
 const RHYTHM_CYCLE_BARS = 20;
 /** Sell the rhythm position after holding it this many bars. */
@@ -232,6 +234,21 @@ function decide(batch: Batch): OrderOut[] {
   const coreValue = valueUsd(coreQty, close);
   let cashLeft = cashUsd;
 
+  // Dust reconciliation: a layer worth less than the sell minimum, that is
+  // not the whole account position, can never be sold on its own. Treat it
+  // as zero for decisions, so a dust residual left by fill ordering can
+  // never block a buy or a sell. (A first version of this bot froze after
+  // bar 468 holding ~$0.24 of rhythm dust: too small to sell, yet > 0, so
+  // it blocked every later buy and sell.) The dust itself stays in the
+  // account and is flattened with everything else at the end of the window.
+  if (rhythmQty > 0 && rhythmValue < minNotionalUsd && heldQty > rhythmQty + 1e-9) {
+    rhythmQty = 0;
+    rhythmAge = 0;
+  }
+  if (coreQty > 0 && coreValue < minNotionalUsd && heldQty > coreQty + 1e-9) {
+    coreQty = 0;
+  }
+
   // --- trend signals (only once both EMAs have values) ---
   // The core and rhythm layers share one account position, so the signals
   // judge the CORE's own quantity: the rhythm position must never block the
@@ -253,11 +270,13 @@ function decide(batch: Batch): OrderOut[] {
   prevGapBps = gapBps;
 
   // --- rhythm sell: after holding long enough, and only if it is worth the minimum ---
+  let soldRhythm = false;
   if (rhythmQty > 0 && rhythmAge >= RHYTHM_HOLD_BARS && exitLeft === 0) {
     if (rhythmValue >= minNotionalUsd + 2) {
       orders.push({ side: 'sell', client_id: clientId('d'), symbol: symbol.name, qty: qtyUnits(rhythmQty), max_slippage_bps: MAX_SLIPPAGE_BPS });
       rhythmQty = 0;
       rhythmAge = 0;
+      soldRhythm = true;
     }
     // Below the minimum the sell would be refused: hold on, it is retried next bar.
   }
@@ -293,7 +312,10 @@ function decide(batch: Batch): OrderOut[] {
   }
 
   // --- rhythm buy: on its fixed rhythm, whenever no rhythm position is open ---
-  if (rhythmQty <= 0 && exitLeft === 0 && batch.seq - lastRhythmBuySeq >= RHYTHM_CYCLE_BARS) {
+  // Never in the same reply as a rhythm sell: the two would fill on the
+  // same next bar, and the order the harness reports those fills in can
+  // leave a dust residual in this layer's bookkeeping.
+  if (rhythmQty <= 0 && exitLeft === 0 && batch.seq - lastRhythmBuySeq >= RHYTHM_CYCLE_BARS && !soldRhythm) {
     if (cashLeft >= RHYTHM_USD) {
       orders.push({ side: 'buy', client_id: clientId('d'), symbol: symbol.name, notional_quote_units: notionalUnits(RHYTHM_USD), max_slippage_bps: MAX_SLIPPAGE_BPS });
       cashLeft -= RHYTHM_USD;
