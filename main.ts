@@ -7,11 +7,22 @@
 // over 24 hours. This bot therefore rides the slow trend and trades little:
 // a slow EMA(50)/EMA(150) crossover decides the one big position, entered and
 // exited in five tranches (splitting a trade cuts its price impact, which
-// grows with the square of the size), and a small $100 position turns over on
+// grows with the square of the size), and a small $150 position turns over on
 // a fixed rhythm so the entry always clears the race's 20-trade bar. Every
 // decision is a pure function of the bars it has been fed: no clock, no
 // randomness, no network, no files outside the repository. Two runs on the
 // same data send the same orders.
+//
+// Two layers, one account position: the harness holds a single position per
+// symbol, so the bot tracks the big (core) and small (rhythm) layers itself
+// from its own filled orders, by client-id prefix ('c' for core, 'd' for
+// rhythm). The core's signals judge the core's own quantity — the rhythm
+// position never blocks a core entry and a core exit never sells the rhythm
+// position. Every sell is worth at least the $100 minimum at the latest
+// close (a sell is only exempt when it empties the whole account position),
+// so a tranche below the minimum is never sent: the remaining core is sold
+// whole instead. The rhythm position is $150, not $100, so that even after a
+// fall it is still worth the $100 a sell must be worth.
 //
 // Protocol: agent-fun/bars-replay/v1, newline-delimited JSON on stdin/stdout.
 // One reply per batch, echoing its seq. Orders decided on a bar's close fill
@@ -32,9 +43,10 @@ const EXIT_GAP_BPS = 0;
 /** Tranches the one big position is built and sold in. */
 const TRANCHES = 5;
 /** Cash kept back so the small rhythm position can always trade. */
-const RESERVE_USD = 150;
-/** The small rhythm position, in USD. It is the minimum buy the harness allows. */
-const RHYTHM_USD = 100;
+const RESERVE_USD = 160;
+/** The small rhythm position, in USD. Bought for $150 so that, even after a
+ *  fall, it is still worth the $100 a sell must be worth at the latest close. */
+const RHYTHM_USD = 150;
 /** Buy the rhythm position again this many bars after its last buy. */
 const RHYTHM_CYCLE_BARS = 20;
 /** Sell the rhythm position after holding it this many bars. */
@@ -147,6 +159,8 @@ let cashUsd = 1000;
 let equityUsd = 1000;
 /** Total held quantity, in whole coins. */
 let heldQty = 0;
+/** How much of the held position is the big trend (core) position, in whole coins. */
+let coreQty = 0;
 /** How much of the held position is the small rhythm position, in whole coins. */
 let rhythmQty = 0;
 /** Bars since the rhythm buy filled. */
@@ -214,23 +228,25 @@ function decide(batch: Batch): OrderOut[] {
     return orders;
   }
 
-  const totalValue = valueUsd(heldQty, close);
   const rhythmValue = valueUsd(rhythmQty, close);
+  const coreValue = valueUsd(coreQty, close);
   let cashLeft = cashUsd;
 
   // --- trend signals (only once both EMAs have values) ---
+  // The core and rhythm layers share one account position, so the signals
+  // judge the CORE's own quantity: the rhythm position must never block the
+  // core from entering, and the exit must never sell the rhythm position.
   if (gapBps !== null && prevGapBps !== null) {
-    if (heldQty <= 0 && gapBps > ENTER_GAP_BPS && prevGapBps <= ENTER_GAP_BPS) {
+    if (coreQty <= 0 && gapBps > ENTER_GAP_BPS && prevGapBps <= ENTER_GAP_BPS) {
       entryLeft = TRANCHES;
     }
-    if (heldQty > 0 && gapBps < EXIT_GAP_BPS && prevGapBps >= EXIT_GAP_BPS) {
+    if (coreQty > 0 && gapBps < EXIT_GAP_BPS && prevGapBps >= EXIT_GAP_BPS) {
       exitLeft = TRANCHES;
       entryLeft = 0;
-      rhythmQty = 0; // the exit tranches below sell the whole position
     }
     // The trend flipped before any entry tranche filled: drop the queued entry
     // rather than buying into a down move on stale intent.
-    if (heldQty <= 0 && entryLeft > 0 && gapBps < EXIT_GAP_BPS) {
+    if (coreQty <= 0 && entryLeft > 0 && gapBps < EXIT_GAP_BPS) {
       entryLeft = 0;
     }
   }
@@ -238,7 +254,7 @@ function decide(batch: Batch): OrderOut[] {
 
   // --- rhythm sell: after holding long enough, and only if it is worth the minimum ---
   if (rhythmQty > 0 && rhythmAge >= RHYTHM_HOLD_BARS && exitLeft === 0) {
-    if (rhythmValue >= minNotionalUsd + 1) {
+    if (rhythmValue >= minNotionalUsd + 2) {
       orders.push({ side: 'sell', client_id: clientId('d'), symbol: symbol.name, qty: qtyUnits(rhythmQty), max_slippage_bps: MAX_SLIPPAGE_BPS });
       rhythmQty = 0;
       rhythmAge = 0;
@@ -246,12 +262,22 @@ function decide(batch: Batch): OrderOut[] {
     // Below the minimum the sell would be refused: hold on, it is retried next bar.
   }
 
-  // --- trend exit: sell the whole position in equal tranches ---
-  if (exitLeft > 0 && heldQty > 0) {
-    const slice = heldQty / exitLeft;
-    orders.push({ side: 'sell', client_id: clientId('c'), symbol: symbol.name, qty: qtyUnits(slice), max_slippage_bps: MAX_SLIPPAGE_BPS });
-    exitLeft -= 1;
-    if (exitLeft === 0) rhythmQty = 0;
+  // --- trend exit: sell the core position in equal tranches ---
+  // A sell must be worth at least the $100 minimum at the latest close (it
+  // is only exempt when it empties the whole account position), so a tranche
+  // below the minimum is never sent: the remaining core is sold whole instead.
+  if (exitLeft > 0 && coreQty > 0) {
+    const slice = coreQty / exitLeft;
+    if (valueUsd(slice, close) >= minNotionalUsd + 2) {
+      orders.push({ side: 'sell', client_id: clientId('c'), symbol: symbol.name, qty: qtyUnits(slice), max_slippage_bps: MAX_SLIPPAGE_BPS });
+      exitLeft -= 1;
+    } else if (coreValue >= minNotionalUsd + 2) {
+      orders.push({ side: 'sell', client_id: clientId('c'), symbol: symbol.name, qty: qtyUnits(coreQty), max_slippage_bps: MAX_SLIPPAGE_BPS });
+      exitLeft = 0;
+    }
+    // If even the whole core is below the minimum, it stays: the window's
+    // final flattening sells it, and it blocks no re-entry (coreQty > 0 only
+    // while it is actually held).
   }
 
   // --- trend entry: one tranche per bar, capped by the cash reserve ---
@@ -288,9 +314,15 @@ function applyBatch(batch: Batch): void {
   for (const p of batch.account.positions) {
     if (p.symbol === symbol.name) heldQty += qtyFromString(p.qty);
   }
-  if (heldQty <= 0) rhythmQty = 0;
+  if (heldQty <= 0) {
+    coreQty = 0;
+    rhythmQty = 0;
+  }
+  if (coreQty > heldQty) coreQty = heldQty;
   if (rhythmQty > heldQty) rhythmQty = heldQty;
-  // Fold this batch's fills into the rhythm bookkeeping.
+  // Fold this batch's fills into the layer bookkeeping. Only FILLED orders
+  // count: a rejected order changes nothing, and a rejected sell must not
+  // shrink the layer it tried to sell.
   for (const f of batch.fills) {
     if (f.status !== 'filled' || f.symbol !== symbol.name) continue;
     const q = qtyFromString(f.qty);
@@ -301,6 +333,13 @@ function applyBatch(batch: Batch): void {
       } else {
         rhythmQty = Math.max(0, rhythmQty - q);
         if (rhythmQty === 0) rhythmAge = 0;
+      }
+    } else if (f.client_id.startsWith('c')) {
+      if (f.side === 'buy') {
+        coreQty += q;
+      } else {
+        coreQty = Math.max(0, coreQty - q);
+        if (coreQty === 0) exitLeft = 0;
       }
     }
   }
